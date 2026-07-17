@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Sequence
 
 from memtomem.config import EmbeddingConfig
@@ -51,6 +53,16 @@ class OnnxEmbedder:
     Install the optional dependency: ``pip install memtomem[onnx]``
     """
 
+    # ORT ``session.run`` is CPU-bound: concurrent runs time-slice the same
+    # cores (the intra-op pool, ``EmbeddingConfig.threads``, is the real
+    # throughput limit) while each in-flight run allocates its own activation
+    # memory — 8 concurrent runs drove RSS to ~31 GB on a 1.2 MB corpus
+    # (#1783). Advertise 1 so the index engine serializes per-file embedding;
+    # the dedicated single-worker executor below is the matching hard
+    # guarantee. Same don't-saturate-the-machine rationale as the
+    # ``threads=4`` default (#640).
+    preferred_concurrency = 1
+
     def __init__(self, config: EmbeddingConfig) -> None:
         self._config = config
         self._model: object | None = None  # fastembed.TextEmbedding
@@ -65,6 +77,31 @@ class OnnxEmbedder:
         # threads — without the lock both would construct (and download)
         # the model.
         self._load_lock = threading.Lock()
+        # Dedicated single-worker executor: the hard cap on concurrent ONNX
+        # inference, matching ``preferred_concurrency`` above. The engine's
+        # asyncio semaphore is only the normal-path scheduler — cancelling a
+        # coroutine awaiting the inference frees the async slot immediately
+        # but cannot stop an already-running ``session.run``, so a follow-up
+        # run could otherwise start a second inference alongside the
+        # abandoned one and recreate the memory amplification (#1783).
+        #
+        # Why a dedicated executor rather than ``asyncio.to_thread`` +
+        # a threading semaphore: with ``max_workers=1`` the executor *is* the
+        # serialization, and it is cancellation-aware in the way the shared
+        # default executor is not. A queued inference whose awaiting task is
+        # cancelled has its future cancelled *before it starts* and never
+        # runs; only the one already-executing run continues (it holds the
+        # lone worker), so the cap holds without cancelled work piling up as
+        # blocked threads in the process-wide default pool.
+        #
+        # Accepted trade-off: ``embed_query`` (search-time) also flows
+        # through this executor, so a query issued mid-reindex waits for the
+        # in-flight file's inference instead of running as an extra
+        # concurrent ``session.run`` — that extra run was part of the
+        # problem, and the wait is bounded by one file's embed.
+        self._infer_executor = ThreadPoolExecutor(
+            max_workers=self.preferred_concurrency, thread_name_prefix="onnx-embed"
+        )
 
     def _get_model(self) -> object:
         """Lazily initialise the fastembed model (downloads on first use).
@@ -123,12 +160,14 @@ class OnnxEmbedder:
         texts: list[str],
         on_progress: Callable[[int, int], None] | None = None,
     ) -> list[list[float]]:
-        """Run inference synchronously — called inside ``to_thread``.
+        """Run inference synchronously — submitted to ``_infer_executor``.
 
-        When ``on_progress`` is provided, iterate fastembed's generator
-        and fire after each yielded vector. The callback is called from
-        the worker thread; callers running on an asyncio loop must wrap
-        with ``loop.call_soon_threadsafe`` (see ``embed_texts``).
+        The single-worker executor serializes these calls, so there is no
+        in-body lock: concurrency is bounded by the pool size, not by this
+        method. When ``on_progress`` is provided, iterate fastembed's
+        generator and fire after each yielded vector. The callback runs on
+        the worker thread; callers on an asyncio loop wrap it with
+        ``loop.call_soon_threadsafe`` (see ``embed_texts``).
         """
         model = self._get_model()
         # Single ``model.embed()`` call — fastembed batches internally
@@ -159,10 +198,14 @@ class OnnxEmbedder:
         text_list = list(texts)
         total = len(text_list)
 
+        loop = asyncio.get_running_loop()
+
         if on_progress is None:
             # Fast path — no callback plumbing, no cross-thread hops.
             try:
-                return await asyncio.to_thread(self._embed_sync, text_list, None)
+                return await loop.run_in_executor(
+                    self._infer_executor, self._embed_sync, text_list, None
+                )
             except EmbeddingError:
                 raise
             except Exception as exc:
@@ -173,7 +216,6 @@ class OnnxEmbedder:
         # SSE stream) is event-loop-bound and not thread-safe. Wrap with
         # ``call_soon_threadsafe`` and throttle to at most ~20 ticks per
         # file so a 1000-text input doesn't fire 1000 cross-thread hops.
-        loop = asyncio.get_running_loop()
         last_reported = [0]
         step = max(1, total // 20)
         progress_warned = [False]
@@ -203,7 +245,9 @@ class OnnxEmbedder:
                 pass
 
         try:
-            return await asyncio.to_thread(self._embed_sync, text_list, _thread_cb)
+            return await loop.run_in_executor(
+                self._infer_executor, self._embed_sync, text_list, _thread_cb
+            )
         except EmbeddingError:
             raise
         except Exception as exc:
@@ -225,5 +269,20 @@ class OnnxEmbedder:
         # on the next session. See #206.
         import gc
 
+        # Drain the executor *before* clearing ``_model``. cancel_futures drops
+        # queued-but-unstarted inference; wait=True then blocks until the one
+        # running worker finishes — including a worker still inside
+        # ``_get_model()`` constructing the model. Clearing ``_model`` before
+        # that worker returns would let it re-assign the freshly-loaded model
+        # right after we null it, resurrecting the ORT session past close()
+        # and breaking the #206 mmap-release guarantee. The blocking
+        # ``shutdown`` runs off the event loop (default executor) so close()
+        # awaits the drain without stalling the loop; the wait is bounded by
+        # one in-flight inference.
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None,
+            functools.partial(self._infer_executor.shutdown, wait=True, cancel_futures=True),
+        )
         self._model = None
         gc.collect()
